@@ -21,6 +21,112 @@ class ProfileToolFilter(BaseModel):
     deny_tools: list[str] = Field(default_factory=list)
 
 
+def _default_profile_tool_filters() -> dict[str, ProfileToolFilter]:
+    """Return balanced default curation filters keeping built-in profiles under 8k schema tok."""
+    return {
+        "core": ProfileToolFilter(
+            deny_tools=[
+                "create_experiment",
+                "create_run",
+                "delete_*",
+                "restore_*",
+                "rename_*",
+                "update_experiment",
+                "update_trace_assessment",
+                "register_llm_judge_scorer",
+                "evaluate_traces",
+                "list_scorers",
+                "log_trace_*",
+                "set_trace_tag",
+                "link_traces_to_run",
+                "get_trace_assessment",
+                "mlflow_promote_*",
+                "mlflow_set_*",
+                "mlflow_register_*",
+                "uc_delete_*",
+                "uc_create_function",
+                "uc_create_volume",
+                "uc_create_schema",
+                "uc_set_*",
+                "uc_refresh_*",
+                "uc_fn_*",
+                "uc_execute_function",
+                "uc_get_model_lineage",
+                "uc_get_model_version",
+                "uc_get_function",
+                "uc_get_volume",
+                "uc_get_table",
+                "uc_get_schema",
+                "uc_get_catalog",
+                "atelier_action",
+                "atelier_architecture",
+                "atelier_manuals",
+                "atelier_worktree",
+                "atelier_auth",
+                "fs_copy_file",
+                "fs_move_file",
+                "fs_delete_*",
+                "fs_create_directory",
+                "memory_export",
+                "memory_import",
+                "memory_delete",
+                "github_create_repo",
+                "github_create_branch",
+                "github_create_issue",
+                "mini_cleanup_job",
+                "mini_resume_job",
+            ]
+        ),
+        "ops": ProfileToolFilter(
+            deny_tools=[
+                "atelier_architecture",
+                "atelier_manuals",
+                "omnigent_create_project",
+                "omnigent_update_session",
+                "omnigent_mark_inbox_item",
+                "docker_create_*",
+                "docker_remove_*",
+                "docker_pull_*",
+                "docker_build_*",
+                "fs_copy_file",
+                "fs_move_file",
+                "fs_delete_*",
+                "fs_create_directory",
+                "github_create_repo",
+                "github_create_branch",
+                "github_create_issue",
+                "mini_cleanup_job",
+                "mini_resume_job",
+            ]
+        ),
+        "browser": ProfileToolFilter(
+            deny_tools=[
+                "emulate",
+                "get_css_styles",
+                "set_logpoints",
+                "performance_*",
+                "lighthouse_audit",
+                "take_heapsnapshot",
+                "screencast_*",
+                "drag",
+                "upload_file",
+                "gateway_upsert_*",
+                "gateway_toggle_*",
+                "gateway_register_*",
+                "gateway_run_*",
+                "gateway_compare_*",
+                "gateway_list_datasets",
+                "gateway_list_profiles",
+                "gateway_probe_*",
+                "gateway_recent_*",
+                "gateway_get_skill",
+                "gateway_search_skills",
+                "gateway_health",
+            ]
+        ),
+    }
+
+
 class ClientPolicy(BaseModel):
     """Per-client authorization and rate-limit policy."""
 
@@ -122,7 +228,9 @@ class GatewaySettings(BaseModel):
     )
     clients: dict[str, ClientPolicy] = Field(default_factory=dict)
     upstream_servers: dict[str, UpstreamServerConfig] = Field(default_factory=dict)
-    profile_tool_filters: dict[str, ProfileToolFilter] = Field(default_factory=dict)
+    profile_tool_filters: dict[str, ProfileToolFilter] = Field(
+        default_factory=_default_profile_tool_filters
+    )
 
     @property
     def is_loopback(self) -> bool:
@@ -778,6 +886,16 @@ def load_settings(config_file: Path | None = None, *, load_dotenv: bool = True) 
     merged = _deep_merge(raw, cleaned_overrides)
     if "profiles" in env_overrides.get("gateway", {}):
         merged.setdefault("gateway", {})["profiles"] = dict(env_overrides["gateway"]["profiles"])
+
+    gw_section = merged.get("gateway")
+    if isinstance(gw_section, dict) and isinstance(gw_section.get("profile_tool_filters"), dict):
+        default_filters = {
+            k: v.model_dump() for k, v in _default_profile_tool_filters().items()
+        }
+        gw_section["profile_tool_filters"] = {
+            **default_filters,
+            **gw_section["profile_tool_filters"],
+        }
 
     settings = MCPStackSettings(**merged)
     if not settings.gateway.clients:

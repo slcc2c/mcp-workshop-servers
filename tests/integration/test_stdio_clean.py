@@ -15,6 +15,7 @@ pytestmark = pytest.mark.integration
 
 async def test_stdio_subprocess_stdout_is_pure_json_rpc(tmp_path: Path) -> None:
     env = dict(os.environ)
+    env["MEMORY_BACKEND"] = "sqlite"
     env["MEMORY_DB_PATH"] = str(tmp_path / "stdio-memory.db")
     env["MEMORY_LEGACY_JSON_PATH"] = str(tmp_path / "missing.json")
     env["MLFLOW_TRACING_ENABLED"] = "false"
