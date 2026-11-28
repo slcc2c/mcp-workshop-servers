@@ -43,9 +43,12 @@ def _make_stub_servers() -> dict[str, FastMCP]:
 
 
 def test_agent_benchmark_cases_are_strictly_read_only() -> None:
-    assert len(AGENT_BENCHMARK_CASES) == 12
+    assert len(AGENT_BENCHMARK_CASES) == 14
     profiles = {case["inputs"]["profile"] for case in AGENT_BENCHMARK_CASES}
-    assert profiles == {"core", "linear-core", "studio"}
+    assert profiles == {"core", "linear-core", "studio", "ops"}
+    for case in AGENT_BENCHMARK_CASES:
+        if case["inputs"]["profile"] in {"core", "linear-core", "ops"}:
+            assert case["expectations"]["max_schema_tokens"] <= 8000
 
 
 async def test_profile_tool_filter_curation_and_yaml_round_trip(
@@ -519,3 +522,25 @@ def test_policy_refusal_marker_avoids_benign_read_only_text() -> None:
         ).value
         is True
     )
+
+
+def test_default_profile_tool_filters_merge_with_local_overrides(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg_path = tmp_path / "gateway.local.yaml"
+    save_local_profiles(
+        cfg_path,
+        {"core": ["memory", "filesystem"], "linear-core": ["gateway", "linear"]},
+        {
+            "linear-core": ProfileToolFilter(allow_tools=["list_teams"]),
+            "browser": ProfileToolFilter(allow_tools=["list_pages"]),
+        },
+    )
+    monkeypatch.setenv("MCP_LOCAL_CONFIG_PATH", str(cfg_path))
+    reloaded = load_settings(load_dotenv=False)
+    filters = reloaded.gateway.profile_tool_filters
+    assert "core" in filters and "delete_*" in filters["core"].deny_tools
+    assert "ops" in filters and "docker_create_*" in filters["ops"].deny_tools
+    assert filters["linear-core"].allow_tools == ["list_teams"]
+    assert filters["browser"].allow_tools == ["list_pages"]
+    assert filters["browser"].deny_tools == []
