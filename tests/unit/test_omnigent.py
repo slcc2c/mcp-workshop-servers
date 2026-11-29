@@ -353,7 +353,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                     "workspace": "/repos/printer",
                     "archived": True,
                     "cost_control_mode_override": "on",
-                    "subagent_routing_override": "off",
+                    "subagent_routing_override": "on",
                     "model_override": None,
                 },
             )
@@ -380,7 +380,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert sent_body["workspace"] == "/repos/printer"
                 assert sent_body["agent_id"] == "agent_polly"
                 assert sent_body["cost_control_mode_override"] == "on"
-                assert sent_body["subagent_routing_override"] == "off"
+                assert sent_body["subagent_routing_override"] == "on"
                 assert sent_body["smart_routing_message"] == "Check status"
 
                 wf_started = json.loads(
@@ -400,7 +400,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert wf_body["workflow_id"] == "wf_1"
                 assert "initial_input" not in wf_body
                 assert wf_body["cost_control_mode_override"] == "on"
-                assert wf_body["subagent_routing_override"] == "off"
+                assert wf_body["subagent_routing_override"] == "on"
                 assert "Fix issue #12" in wf_body["smart_routing_message"]
 
                 await client.call_tool(
@@ -525,7 +525,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert updated_sess["projectId"] == "proj_printer"
                 assert updated_sess["archived"] is True
                 assert updated_sess["costControlMode"] == "on"
-                assert updated_sess["subagentRouting"] == "off"
+                assert updated_sess["subagentRouting"] == "on"
                 assert updated_sess["sessionUrl"] == "https://studio.ts.net:8446/c/sess_1"
                 assert patch_sess_route.call_count == 1
                 patch_body = json.loads(patch_sess_route.calls[0].request.content)
@@ -534,7 +534,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                     "title": "Renamed Work",
                     "archived": True,
                     "cost_control_mode_override": "on",
-                    "subagent_routing_override": "off",
+                    "subagent_routing_override": "on",
                 }
 
 

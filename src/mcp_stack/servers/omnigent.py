@@ -200,7 +200,7 @@ def create_omnigent_server(
             payload["model_override"] = model_override
         elif smart_routing:
             payload["cost_control_mode_override"] = "on"
-            payload["subagent_routing_override"] = "off"
+            payload["subagent_routing_override"] = "on"
             if prompt.strip():
                 payload["smart_routing_message"] = prompt
         if workflow_id:
@@ -482,8 +482,8 @@ def create_omnigent_server(
           explicit `workspace` directory such as `/Users/spencer/repos/<repo-name>`); do NOT
           attach unrelated coding sessions to `Ops & Digests` (reserved for scheduled digests/ops).
         - Leave `model_override` unset so Smart Routing (`smart_routing=True`) selects the
-          top-level model automatically (while sub-agents keep their native subscription
-          defaults) instead of defaulting straight to Fable.
+          top-level model automatically, and routes sub-agent spawns the same way, instead
+          of defaulting straight to Fable.
         - Use `omnigent_update_session` to move, rename, archive, or update Smart Routing on
           an existing session.
         """
@@ -523,7 +523,7 @@ def create_omnigent_server(
             body["model_override"] = model_override
         if smart_routing is True:
             body["cost_control_mode_override"] = "on"
-            body["subagent_routing_override"] = "off"
+            body["subagent_routing_override"] = "on"
         elif smart_routing is False:
             body["cost_control_mode_override"] = "off"
             body["subagent_routing_override"] = "off"
