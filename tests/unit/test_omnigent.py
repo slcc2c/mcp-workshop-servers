@@ -10,7 +10,6 @@ import respx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
-
 from mcp_stack.core.config import OmnigentSettings
 from mcp_stack.gateway.app import build_gateway_app
 from mcp_stack.servers.omnigent import create_omnigent_server
@@ -353,7 +352,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                     "workspace": "/repos/printer",
                     "archived": True,
                     "cost_control_mode_override": "on",
-                    "subagent_routing_override": "off",
+                    "subagent_routing_override": "on",
                     "model_override": None,
                 },
             )
@@ -380,7 +379,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert sent_body["workspace"] == "/repos/printer"
                 assert sent_body["agent_id"] == "agent_polly"
                 assert sent_body["cost_control_mode_override"] == "on"
-                assert sent_body["subagent_routing_override"] == "off"
+                assert sent_body["subagent_routing_override"] == "on"
                 assert sent_body["smart_routing_message"] == "Check status"
 
                 wf_started = json.loads(
@@ -400,7 +399,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert wf_body["workflow_id"] == "wf_1"
                 assert "initial_input" not in wf_body
                 assert wf_body["cost_control_mode_override"] == "on"
-                assert wf_body["subagent_routing_override"] == "off"
+                assert wf_body["subagent_routing_override"] == "on"
                 assert "Fix issue #12" in wf_body["smart_routing_message"]
 
                 await client.call_tool(
@@ -504,6 +503,8 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                         "workspace": "/repos/demo-app",
                         "agent_id": "agent_polly",
                         "use_worktree": False,
+                        "smart_routing": True,
+                        "cost_control_mode": "on",
                     },
                 }
 
@@ -525,7 +526,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                 assert updated_sess["projectId"] == "proj_printer"
                 assert updated_sess["archived"] is True
                 assert updated_sess["costControlMode"] == "on"
-                assert updated_sess["subagentRouting"] == "off"
+                assert updated_sess["subagentRouting"] == "on"
                 assert updated_sess["sessionUrl"] == "https://studio.ts.net:8446/c/sess_1"
                 assert patch_sess_route.call_count == 1
                 patch_body = json.loads(patch_sess_route.calls[0].request.content)
@@ -534,7 +535,7 @@ async def test_omnigent_mutation_tools_when_enabled(make_settings) -> None:
                     "title": "Renamed Work",
                     "archived": True,
                     "cost_control_mode_override": "on",
-                    "subagent_routing_override": "off",
+                    "subagent_routing_override": "on",
                 }
 
 
@@ -673,3 +674,118 @@ async def test_omnigent_unified_memory_tools_and_mutation_gate(make_settings) ->
             assert dl["deleted"] is True
             assert del_route.call_count == 1
             assert del_route.calls[0].request.headers["Origin"] == "http://omni.test"
+
+
+async def test_omnigent_agy_bleed_tools_and_mutation_guards(make_settings) -> None:
+    calls: list[list[str]] = []
+
+    async def fake_agy_runner(argv: list[str]) -> dict[str, object]:
+        calls.append(argv)
+        if argv[:2] == ["agy-bleed", "status"]:
+            return {
+                "auto_stop_armed": False,
+                "summary": {
+                    "scanned_count": 3,
+                    "bleeding_count": 2,
+                    "runaway_count": 1,
+                    "tier1_count": 1,
+                },
+                "threads": [
+                    {
+                        "conversation_id": "bdd93afa-cfca-4b24-85d2-0e9bb4955653",
+                        "title": "Tonverk Software Pull",
+                        "is_tier1": True,
+                        "severity": "tier1_protected",
+                    }
+                ],
+            }
+        return {"ok": True, "argv": argv}
+
+    settings = make_settings(
+        omnigent=OmnigentSettings(
+            base_url="http://omni.test",
+            public_url="https://omni.example",
+            allow_mutations=False,
+        )
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        _mock_read_routes(router)
+        async with httpx.AsyncClient() as http_cli:
+            ro_srv = create_omnigent_server(
+                settings, http_client=http_cli, agy_ops_runner=fake_agy_runner
+            )
+            async with Client(ro_srv) as client:
+                st = json.loads((await client.call_tool("omnigent_get_status", {})).content[0].text)
+                assert st["antigravityBleed"]["bleeding_count"] == 2
+                assert st["antigravityBleed"]["autoStopArmed"] is False
+
+                bleed = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_agy_bleed_status", {"include_idle": False, "limit": 10}
+                        )
+                    ).content[0].text
+                )
+                assert bleed["threads"][0]["title"] == "Tonverk Software Pull"
+                assert "--active-only" in calls[-1]
+
+                # Dry-run remediate works even when allow_mutations=False (no --execute flag sent)
+                preview = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_agy_remediate",
+                            {"target": "Mega Rewrite", "action": "stop", "dry_run": True},
+                        )
+                    ).content[0].text
+                )
+                assert "--execute" not in preview["argv"]
+
+                # Live remediate (dry_run=False) and configure_guardrail require mutations=True
+                with pytest.raises(ToolError, match="disabled"):
+                    await client.call_tool(
+                        "omnigent_agy_remediate",
+                        {"target": "Mega Rewrite", "action": "stop", "dry_run": False},
+                    )
+                with pytest.raises(ToolError, match="disabled"):
+                    await client.call_tool(
+                        "omnigent_agy_configure_guardrail",
+                        {"add_tier1_title": "Tonverk Software Pull"},
+                    )
+
+            settings.omnigent.allow_mutations = True
+            rw_srv = create_omnigent_server(
+                settings, http_client=http_cli, agy_ops_runner=fake_agy_runner
+            )
+            async with Client(rw_srv) as client:
+                cfg_res = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_agy_configure_guardrail",
+                            {"add_tier1_title": "Music Lab DSP", "auto_stop_armed": False},
+                        )
+                    ).content[0].text
+                )
+                assert cfg_res["argv"] == ["agy-bleed", "arm", "--disable"]
+
+                exec_res = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_agy_remediate",
+                            {
+                                "target": "Steam Plugin Update Goal Setting",
+                                "action": "compact",
+                                "target_tier": "medium",
+                                "dry_run": False,
+                            },
+                        )
+                    ).content[0].text
+                )
+                assert exec_res["argv"] == [
+                    "agy-bleed",
+                    "compact",
+                    "Steam Plugin Update Goal Setting",
+                    "--tier",
+                    "medium",
+                    "--execute",
+                ]

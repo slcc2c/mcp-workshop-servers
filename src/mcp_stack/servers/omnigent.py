@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
+import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -53,15 +58,40 @@ def _compact_session_row(row: dict[str, Any], public_base: str) -> dict[str, Any
     }
 
 
+OMNIGENT_OPS_SCRIPT = Path("/Users/spencer/repos/atelier/scripts/omnigent/omnigent_ops.py")
+
+
+async def _default_agy_ops_runner(args: list[str]) -> dict[str, Any]:
+    """Invoke `omnigent_ops.py agy-bleed ...` asynchronously and parse JSON stdout."""
+    if not OMNIGENT_OPS_SCRIPT.is_file():
+        raise ToolError(f"omnigent_ops.py not found at {OMNIGENT_OPS_SCRIPT}")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(OMNIGENT_OPS_SCRIPT),
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    out = stdout_b.decode("utf-8", errors="replace").strip()
+    err = stderr_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        raise ToolError(f"omnigent-ops {' '.join(args)} failed ({proc.returncode}): {err or out}")
+    parsed = json.loads(out) if out else {}
+    return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+
 def create_omnigent_server(
     settings: MCPStackSettings,
     *,
     secret_resolver: SecretResolver | None = None,
     http_client: httpx.AsyncClient | None = None,
     auth: Any | None = None,
+    agy_ops_runner: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
 ) -> FastMCP:
     """Create the async Omnigent REST/SSE bridge MCP server."""
     resolver = secret_resolver or SecretResolver(settings.secrets)
+    run_agy_ops = agy_ops_runner or _default_agy_ops_runner
     mcp = FastMCP("omnigent", auth=auth)
     mcp.add_middleware(MLflowTracingMiddleware(settings, "omnigent"))
 
@@ -173,7 +203,7 @@ def create_omnigent_server(
         workspace: str | None = None,
         model_override: str | None = None,
         workflow_id: str | None = None,
-        smart_routing: bool = True,
+        smart_routing: bool | None = None,
     ) -> dict[str, Any]:
         proj_id: str | None = None
         proj_cfg: dict[str, Any] = {}
@@ -185,6 +215,11 @@ def create_omnigent_server(
         resolved_agent = agent_id or proj_cfg.get("agent_id") or await _resolve_default_agent_id()
         resolved_host = host_id or proj_cfg.get("host_id") or await _resolve_default_host_id()
         resolved_workspace = workspace or proj_cfg.get("workspace")
+        effective_smart_routing = (
+            smart_routing
+            if smart_routing is not None
+            else bool(proj_cfg.get("smart_routing", proj_cfg.get("cost_control_mode") != "off"))
+        )
 
         payload: dict[str, Any] = {
             "agent_id": resolved_agent,
@@ -199,11 +234,14 @@ def create_omnigent_server(
             payload["title"] = title
         if model_override:
             payload["model_override"] = model_override
-        elif smart_routing:
+        elif effective_smart_routing:
             payload["cost_control_mode_override"] = "on"
-            payload["subagent_routing_override"] = "off"
+            payload["subagent_routing_override"] = "on"
             if prompt.strip():
                 payload["smart_routing_message"] = prompt
+        elif proj_cfg.get("subagent_routing") is True:
+            payload["cost_control_mode_override"] = "off"
+            payload["subagent_routing_override"] = "on"
         if workflow_id:
             payload["workflow_id"] = workflow_id
 
@@ -250,7 +288,21 @@ def create_omnigent_server(
         active_count = sum(1 for t in tasks if t.get("state") == "active")
         paused_count = sum(1 for t in tasks if t.get("state") == "paused")
 
-        return {
+        agy_bleed_summary: dict[str, Any] | None = None
+        is_local_hub = _base_url().startswith(("http://127.0.0.1", "http://localhost"))
+        if agy_ops_runner is not None or (is_local_hub and OMNIGENT_OPS_SCRIPT.is_file()):
+            with contextlib.suppress(Exception):
+                snap = await asyncio.wait_for(
+                    run_agy_ops(["agy-bleed", "status", "--active-only", "--json"]),
+                    timeout=4.0,
+                )
+                if isinstance(snap.get("summary"), dict):
+                    agy_bleed_summary = {
+                        "autoStopArmed": bool(snap.get("auto_stop_armed", False)),
+                        **snap["summary"],
+                    }
+
+        out_status: dict[str, Any] = {
             "ok": health.get("status") == "ok" and len(online_hosts) > 0,
             "serverVersion": info.get("server_version"),
             "singleUser": bool(info.get("single_user", False)),
@@ -265,9 +317,15 @@ def create_omnigent_server(
             "publicUrl": _public_base_url(),
             "mutationsEnabled": settings.omnigent.allow_mutations,
         }
+        if agy_bleed_summary is not None:
+            out_status["antigravityBleed"] = agy_bleed_summary
+        return out_status
 
     def _compact_project_row(row: dict[str, Any], *, created: bool | None = None) -> dict[str, Any]:
         cfg = row.get("config") or {}
+        smart_routing = cfg.get("smart_routing")
+        if not isinstance(smart_routing, bool):
+            smart_routing = cfg.get("cost_control_mode") == "on"
         out: dict[str, Any] = {
             "id": row.get("id"),
             "name": row.get("name"),
@@ -275,6 +333,7 @@ def create_omnigent_server(
             "agentId": cfg.get("agent_id"),
             "hostId": cfg.get("host_id"),
             "useWorktree": cfg.get("use_worktree"),
+            "smartRouting": bool(smart_routing),
             "baseBranch": cfg.get("base_branch"),
             "icon": cfg.get("icon"),
         }
@@ -297,6 +356,7 @@ def create_omnigent_server(
         icon: str | None = None,
         use_worktree: bool = False,
         base_branch: str | None = None,
+        smart_routing: bool = True,
     ) -> dict[str, Any]:
         """Create an Omnigent project for a repo or playground workspace (case-insensitive)."""
         _require_mutations("create a project")
@@ -323,6 +383,8 @@ def create_omnigent_server(
             "workspace": clean_workspace,
             "agent_id": resolved_agent,
             "use_worktree": use_worktree,
+            "smart_routing": smart_routing,
+            "cost_control_mode": "on" if smart_routing else "off",
         }
         if icon is not None:
             config["icon"] = icon
@@ -478,7 +540,7 @@ def create_omnigent_server(
         workspace: str | None = None,
         model_override: str | None = None,
         workflow_id: str | None = None,
-        smart_routing: bool = True,
+        smart_routing: bool | None = None,
     ) -> dict[str, Any]:
         """Start a new Omnigent session, inheriting defaults from an optional project name or ID.
 
@@ -528,7 +590,7 @@ def create_omnigent_server(
             body["model_override"] = model_override
         if smart_routing is True:
             body["cost_control_mode_override"] = "on"
-            body["subagent_routing_override"] = "off"
+            body["subagent_routing_override"] = "on"
         elif smart_routing is False:
             body["cost_control_mode_override"] = "off"
             body["subagent_routing_override"] = "off"
@@ -737,5 +799,77 @@ def create_omnigent_server(
         _require_mutations("delete unified memory")
         clean = "/" + path.strip().lstrip("/")
         return await _omni_request("DELETE", "/v1/memory/entry", params={"path": clean})
+
+    @mcp.tool()
+    async def omnigent_agy_bleed_status(
+        include_idle: bool = True,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """Inspect Antigravity threads for XHigh bleed and Tier 1 protection (read-only)."""
+        clamped = max(1, min(limit, 100))
+        cmd = ["agy-bleed", "status", "--json", "--limit", str(clamped)]
+        if not include_idle:
+            cmd.append("--active-only")
+        return await run_agy_ops(cmd)
+
+    @mcp.tool()
+    async def omnigent_agy_configure_guardrail(
+        add_tier1_title: str | None = None,
+        remove_tier1_title: str | None = None,
+        add_tier1_id: str | None = None,
+        remove_tier1_id: str | None = None,
+        auto_stop_armed: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update Antigravity Tier 1 threads or toggle auto_stop_armed (Tier 1 stays exempt)."""
+        _require_mutations("configure Antigravity bleed guardrails")
+        result: dict[str, Any] = {}
+        tier1_fields = (add_tier1_title, remove_tier1_title, add_tier1_id, remove_tier1_id)
+        if any(v is not None for v in tier1_fields):
+            t1_cmd = ["agy-bleed", "tier1"]
+            if add_tier1_title:
+                t1_cmd.extend(["--add-title", add_tier1_title])
+            if remove_tier1_title:
+                t1_cmd.extend(["--remove-title", remove_tier1_title])
+            if add_tier1_id:
+                t1_cmd.extend(["--add-id", add_tier1_id])
+            if remove_tier1_id:
+                t1_cmd.extend(["--remove-id", remove_tier1_id])
+            result = await run_agy_ops(t1_cmd)
+        if auto_stop_armed is not None:
+            arm_flag = "--enable" if auto_stop_armed else "--disable"
+            result = await run_agy_ops(["agy-bleed", "arm", arm_flag])
+        if not result:
+            raise ToolError("Provide at least one Tier 1 or auto_stop_armed change.")
+        return result
+
+    @mcp.tool()
+    async def omnigent_agy_remediate(
+        target: str,
+        action: Literal["stop", "compact", "handoff"],
+        dry_run: bool = True,
+        target_tier: Literal["medium", "flash"] = "medium",
+        project: str | None = None,
+        start_turn: bool = False,
+        override_tier1: bool = False,
+    ) -> dict[str, Any]:
+        """Dry-run (default) or run stop, compact, or idle Omnigent handoff for a thread."""
+        if not dry_run:
+            _require_mutations(f"execute Antigravity {action}")
+        clean_target = target.strip()
+        if not clean_target:
+            raise ToolError("Target conversation ID or title must not be empty.")
+        cmd = ["agy-bleed", action, clean_target]
+        if action == "compact":
+            cmd.extend(["--tier", target_tier])
+        if action in ("stop", "compact") and override_tier1:
+            cmd.append("--override-tier1")
+        if action == "handoff":
+            if project:
+                cmd.extend(["--project", project])
+            if start_turn:
+                cmd.append("--start-turn")
+        if not dry_run:
+            cmd.append("--execute")
+        return await run_agy_ops(cmd)
 
     return mcp
