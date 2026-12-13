@@ -304,3 +304,33 @@ plugin_owned_skills: [pdf, grilling, grill-me]
     )
     assert remote_res["status"] == "offline_skipped"
     assert remote_res["fallback"] == "remote_keeps_last_verified"
+
+
+def test_plugin_builtin_alias_group_ignores_cross_runtime_vendor_only_copies(
+    tmp_path: Path,
+) -> None:
+    home, mpath = _setup_fixture_home(tmp_path)
+    # Remove target/repo grilling copies so only cross-runtime vendor plugin copies remain
+    (home / ".codex/skills/grilling").rename(home / ".agents/skills/grilling-moved")
+    (home / "repos/sample_repo/.agents/skills/grill-me").rename(
+        home / ".agents/skills/grill-me-moved"
+    )
+    (home / "repos/sample_repo/.claude/skills/grill-me").rename(
+        home / ".agents/skills/grill-me-moved2"
+    )
+    _write_skill(home / ".claude/skills/synced/bucket-1", "grilling", "claude synced grilling")
+    codex_grill = home / ".codex/plugins/cache/claude-cowork/anthropic-skills/1.0/skills/grilling"
+    _write_skill(codex_grill.parent, "grilling", "codex plugin grilling")
+
+    manifest = load_skills_manifest(mpath)
+    report = audit_skills(manifest, home_dir=home, repos_root=home / "repos")
+    grilling_collisions = [c for c in report["collisions"] if c["group"] == "grilling"]
+    assert grilling_collisions == []
+
+    # Adding a user target copy must still flag as an alias-collision
+    _write_skill(home / ".codex/skills", "grilling", "user shadow grilling")
+    shadow_report = audit_skills(manifest, home_dir=home, repos_root=home / "repos")
+    assert any(
+        c["group"] == "grilling" and c["kind"] == "alias-collision"
+        for c in shadow_report["collisions"]
+    )
