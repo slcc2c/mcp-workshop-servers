@@ -618,7 +618,17 @@ def audit_skills(
         distinct_layers = {
             f"{o['layer']}:{o.get('origin', '')}" for o in occurrences
         }
-        if len(distinct_layers) > 1:
+        has_user_or_repo = any(
+            o["layer"].startswith(("target:", "canonical:", "repo:"))
+            for o in occurrences
+        )
+        distinct_runtimes = {o["layer"].split("-", 1)[0] for o in occurrences}
+        vendor_only_distinct_runtimes = (
+            ag.canonical_owner == "plugin/builtin"
+            and not has_user_or_repo
+            and len(distinct_runtimes) == len(distinct_layers)
+        )
+        if len(distinct_layers) > 1 and not vendor_only_distinct_runtimes:
             collisions.append(
                 {
                     "group": ag.id,
