@@ -43,7 +43,14 @@ def test_buzz_post_and_reply_invoke_cli():
         res = mod.buzz_post_message("11111111-1111-1111-1111-111111111111", "hello")
         assert res == {"accepted": True}
         mock_run.assert_called_once_with(
-            ["messages", "send", "--channel", "11111111-1111-1111-1111-111111111111", "--content", "hello"]
+            [
+                "messages",
+                "send",
+                "--channel",
+                "11111111-1111-1111-1111-111111111111",
+                "--content",
+                "hello",
+            ]
         )
 
     with patch.object(mod, "_run_buzz", return_value={"accepted": True}) as mock_run:
@@ -69,7 +76,9 @@ def test_buzz_search_unscoped_uses_messages_search():
     with patch.object(mod, "_run_buzz", return_value=expected) as mock_run:
         res = mod.buzz_search("factory", limit=15)
         assert res == expected
-        mock_run.assert_called_once_with(["messages", "search", "--query", "factory", "--limit", "15"])
+        mock_run.assert_called_once_with(
+            ["messages", "search", "--query", "factory", "--limit", "15"]
+        )
 
 
 def test_buzz_search_channel_scoped_uses_raw_query_and_compacts():
@@ -78,7 +87,15 @@ def test_buzz_search_channel_scoped_uses_raw_query_and_compacts():
     mod = _load_module()
     cid = "11111111-1111-1111-1111-111111111111"
     raw_events = [
-        {"id": "ev1", "pubkey": "pk1", "kind": 9, "content": "factory hit", "created_at": 123, "tags": [], "sig": "s"},
+        {
+            "id": "ev1",
+            "pubkey": "pk1",
+            "kind": 9,
+            "content": "factory hit",
+            "created_at": 123,
+            "tags": [],
+            "sig": "s",
+        },
         "ignored-non-dict",
     ]
 

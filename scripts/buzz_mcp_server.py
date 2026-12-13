@@ -1,4 +1,4 @@
-"""FastMCP Streamable-HTTP server exposing self-hosted Block Buzz workspace tools with MLflow 3.x tracing."""
+"""FastMCP Streamable-HTTP server exposing self-hosted Block Buzz tools with MLflow 3.x tracing."""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,9 @@ from starlette.responses import JSONResponse
 
 BUZZ_BIN = os.environ.get("BUZZ_BIN", "/Users/spencer/.local/bin/buzz")
 BUZZ_RELAY_URL = os.environ.get("BUZZ_RELAY_URL", "https://buzz.slcc2c.com")
-BUZZ_KEY_FILE = Path(os.environ.get("BUZZ_KEY_FILE", "/Users/spencer/.local/share/buzz/keys/owner.json"))
+BUZZ_KEY_FILE = Path(
+    os.environ.get("BUZZ_KEY_FILE", "/Users/spencer/.local/share/buzz/keys/owner.json")
+)
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5002")
 MLFLOW_EXPERIMENT = os.environ.get("BUZZ_MLFLOW_EXPERIMENT", "buzz-agents")
 
@@ -71,7 +73,7 @@ def _run_buzz(args: list[str], *, timeout_s: float = 15.0) -> Any:
 
 
 def resolve_channel_id(channel: str) -> str:
-    """Resolve a channel UUID or human-readable name (with optional leading '#') to a channel UUID."""
+    """Resolve a channel UUID or name (with optional leading '#') to a channel UUID."""
     target = channel.strip()
     if not target:
         raise ValueError("channel must not be empty")
@@ -90,7 +92,9 @@ def resolve_channel_id(channel: str) -> str:
 
 mcp = FastMCP(
     "buzz",
-    instructions="Self-hosted Block Buzz workspace channels, messages, threads, and member queries.",
+    instructions=(
+        "Self-hosted Block Buzz workspace channels, messages, threads, and member queries."
+    ),
 )
 
 
