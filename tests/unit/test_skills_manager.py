@@ -167,6 +167,21 @@ def test_promote_skill_copies_into_canonical_and_updates_manifest(tmp_path: Path
     assert "tdd" in updated.sources["atelier-personal"].skills
 
 
+def test_promote_skill_in_place_canonical_dir_preserves_files(tmp_path: Path) -> None:
+    home, mpath = _setup_fixture_home(tmp_path)
+    in_place = _write_skill(
+        home / "repos/atelier/templates/agents/skills",
+        "already-canonical",
+        "Keep this intact.",
+    )
+    res = promote_skill(mpath, str(in_place), dry_run=False, home_dir=home)
+    assert res["skill"] == "already-canonical"
+    assert (in_place / "SKILL.md").is_file()
+    assert "Keep this intact." in (in_place / "SKILL.md").read_text(encoding="utf-8")
+    updated = load_skills_manifest(mpath)
+    assert "already-canonical" in updated.sources["atelier-personal"].skills
+
+
 def test_disabled_plugins_filtered_and_repo_dual_skills_deduped(tmp_path: Path) -> None:
     from mcp_stack.skills import dedupe_repo_dual_skills
 
@@ -334,3 +349,33 @@ def test_plugin_builtin_alias_group_ignores_cross_runtime_vendor_only_copies(
         c["group"] == "grilling" and c["kind"] == "alias-collision"
         for c in shadow_report["collisions"]
     )
+
+
+def test_sync_and_audit_enforce_source_allowlist(tmp_path: Path) -> None:
+    import yaml
+
+    home, mpath = _setup_fixture_home(tmp_path)
+    _write_skill(home / "repos/atelier/templates/agents/skills", "prd-authoring", "PRD")
+    _write_skill(home / "repos/atelier/templates/agents/skills", "other-skill", "Other")
+
+    data = yaml.safe_load(mpath.read_text(encoding="utf-8"))
+    data["sources"]["atelier-personal"]["skills"].extend(["prd-authoring", "other-skill"])
+    data["targets"]["scoped-plugin"] = {
+        "dir": "~/.gemini/config/plugins/scoped-kit/skills",
+        "sources": ["atelier-personal"],
+        "preserve_unlisted": False,
+        "source_allowlist": {"atelier-personal": ["prd-authoring"]},
+    }
+    mpath.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+    manifest = load_skills_manifest(mpath)
+    sync_skills(manifest, dry_run=False, targets=["scoped-plugin"], home_dir=home)
+
+    plugin_dir = home / ".gemini/config/plugins/scoped-kit/skills"
+    assert sorted(p.name for p in plugin_dir.iterdir()) == ["prd-authoring"]
+
+    report = audit_skills(manifest, home_dir=home, repos_root=home / "repos")
+    scoped = report["targets"]["scoped-plugin"]
+    assert scoped["counts"]["missing"] == 0
+    assert scoped["counts"]["extra_unmanaged"] == 0
+    assert scoped["counts"]["synced"] == 1

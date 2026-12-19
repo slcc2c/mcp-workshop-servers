@@ -171,3 +171,38 @@ def test_load_settings_parses_op_mode(
     monkeypatch.setenv("OP_MODE", "bogus")
     with pytest.raises(ValueError, match="Invalid OP_MODE"):
         load_settings(config_file=cfg, load_dotenv=False)
+
+
+def test_upstream_stdio_keep_alive_propagates_to_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp_stack.core.config import MCPStackSettings, UpstreamServerConfig
+    from mcp_stack.gateway import upstreams
+
+    default_cfg = UpstreamServerConfig(transport="stdio", command="/usr/bin/true")
+    assert default_cfg.keep_alive is True
+
+    no_keep_alive = UpstreamServerConfig(
+        transport="stdio", command="/usr/bin/true", keep_alive=False
+    )
+    assert no_keep_alive.keep_alive is False
+
+    captured: dict[str, object] = {}
+
+    class FakeStdioTransport:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+    class FakeProxy:
+        def add_middleware(self, _mw: object) -> None:
+            pass
+
+    monkeypatch.setattr(upstreams, "StdioTransport", FakeStdioTransport)
+    monkeypatch.setattr(upstreams, "create_proxy", lambda _t, name="": FakeProxy())
+
+    proxy, info = upstreams.build_upstream_proxy(
+        "peekaboo", no_keep_alive, MCPStackSettings()
+    )
+    assert proxy is not None
+    assert info["status"] == "proxy"
+    assert captured["keep_alive"] is False

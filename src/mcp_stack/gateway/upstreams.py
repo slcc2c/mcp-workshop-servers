@@ -270,7 +270,7 @@ def build_upstream_proxy(
             args=list(cfg.args),
             env=merged_env,
             cwd=str(cfg.cwd) if cfg.cwd is not None else None,
-            keep_alive=True,
+            keep_alive=cfg.keep_alive,
         )
 
     proxy = create_proxy(transport, name=slug)

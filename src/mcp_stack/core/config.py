@@ -153,6 +153,7 @@ class UpstreamServerConfig(BaseModel):
     compose_into_full: bool = True
     profiles: list[str] = Field(default_factory=lambda: ["studio"])
     timeout_s: float = 5.0
+    keep_alive: bool = True
     registry_name: str | None = None
     governance: str = "external-proxy"
     description: str = ""

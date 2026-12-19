@@ -450,3 +450,106 @@ def test_coerce_remote_git_source_handles_bare_and_tree_github_urls() -> None:
         == "https://github.com/org/repo/archive/main.zip"
     )
     assert _coerce_remote_git_source("/tmp/local-skill") == "/tmp/local-skill"
+
+
+def test_publish_local_skills_dereferences_symlinked_skill_md(tmp_path: Path) -> None:
+    from mcp_stack.skill_registry import publish_local_skills_to_mlflow
+
+    home = tmp_path / "home"
+    repos = home / "repos"
+    manifest = repos / "atelier/templates/agents/skills-manifest.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("version: 1\nsources: {}\ntargets: {}\n", encoding="utf-8")
+
+    target_md = repos / "buzz/desktop/screenshot_skill.md"
+    target_md.parent.mkdir(parents=True, exist_ok=True)
+    target_md.write_text("---\nname: desktop-screenshot\n---\n\nTake screenshot.\n", encoding="utf-8")
+
+    skill_dir = repos / "buzz/.agents/skills/desktop-screenshot"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").symlink_to(target_md)
+
+    seen_uploads: list[tuple[bool, str]] = []
+    store: dict[tuple[str, str], list[Any]] = {}
+    fake_mlflow = _make_fake_mlflow(store)
+    orig_register = fake_mlflow.genai.register_skill
+
+    def _checking_register(*, source: Any, name: str | None = None, organization: str = "", status: str = "draft") -> Any:
+        md_file = Path(str(source)) / "SKILL.md"
+        assert not md_file.is_symlink(), "register_skill received a symlinked SKILL.md"
+        seen_uploads.append((md_file.is_symlink(), md_file.read_text(encoding="utf-8")))
+        return orig_register(source=source, name=name, organization=organization, status=status)
+
+    fake_mlflow.genai.register_skill = _checking_register
+
+    settings = MCPStackSettings()
+    settings.mlflow.allow_mutations = True
+    settings.skills.manifest_path = manifest
+    settings.skills.repos_root = repos
+
+    res = publish_local_skills_to_mlflow(
+        settings,
+        include_repos=True,
+        dry_run=False,
+        repos_root=repos,
+        home_dir=home,
+        mlflow_module=fake_mlflow,
+    )
+    assert res["errorCount"] == 0
+    assert res["publishedCount"] == 1
+    assert len(seen_uploads) == 1
+    assert "Take screenshot." in seen_uploads[0][1]
+
+
+def test_restore_registry_preserves_remote_git_source(tmp_path: Path) -> None:
+    from mcp_stack.skill_registry import restore_registry_from_lockfile
+
+    home = tmp_path / "home"
+    repos = home / "repos"
+    manifest = repos / "atelier/templates/agents/skills-manifest.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("version: 1\nsources: {}\ntargets: {}\n", encoding="utf-8")
+
+    mat_root = tmp_path / "registry-skills"
+    for sk in ("swiftui-pro", "frontend-design"):
+        d = mat_root / "web" / sk
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {sk}\n---\n", encoding="utf-8")
+
+    lock_path = repos / "atelier/templates/agents/web-skills-lock.yaml"
+    lock_path.write_text(
+        "version: 1\n"
+        "tracking_uri: http://localhost:5002\n"
+        f"materialize_root: {mat_root}\n"
+        "skills:\n"
+        "- name: swiftui-pro\n"
+        "  organization: web\n"
+        "  source: https://github.com/twostraws/SwiftUI-Agent-Skill\n"
+        "  alias: production\n"
+        "  version: 1\n"
+        "  digest: abc\n"
+        "- name: frontend-design\n"
+        "  organization: web\n"
+        "  source: /old/quarantine/frontend-design\n"
+        "  alias: production\n"
+        "  version: 1\n"
+        "  digest: def\n",
+        encoding="utf-8",
+    )
+
+    settings = MCPStackSettings()
+    settings.mlflow.allow_mutations = True
+    settings.skills.manifest_path = manifest
+    settings.skills.repos_root = repos
+
+    res = restore_registry_from_lockfile(
+        settings,
+        dry_run=True,
+        lock_path=lock_path,
+        materialize_root=mat_root,
+        home_dir=home,
+        mlflow_module=_make_fake_mlflow({}),
+    )
+    by_name = {item["name"]: item["source"] for item in res["webRestored"]}
+    assert by_name["swiftui-pro"] == "https://github.com/twostraws/SwiftUI-Agent-Skill"
+    assert by_name["frontend-design"] == str(mat_root / "web/frontend-design")
