@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
 import os
 import re
@@ -12,11 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from fastmcp import Client, FastMCP
+from fastmcp.client.auth import OAuth
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 from fastmcp.exceptions import ToolError
 from fastmcp.server import create_proxy
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.tool import Tool, ToolResult
+from key_value.aio.stores.filetree import (
+    FileTreeStore,
+    FileTreeV1CollectionSanitizationStrategy,
+    FileTreeV1KeySanitizationStrategy,
+)
 from pydantic import SecretStr
 
 from mcp_stack.core.config import MCPStackSettings, UpstreamServerConfig
@@ -24,6 +31,73 @@ from mcp_stack.core.secrets import SecretResolutionError, SecretResolver
 from mcp_stack.core.tracing import MLflowTracingMiddleware
 
 _PREFIXED_ENV_RE = re.compile(r"^(.*?)\benv:([A-Za-z_][A-Za-z0-9_]*)(.*)$")
+DEFAULT_OAUTH_STORAGE_DIR = Path("~/.local/share/mcp-stack/oauth").expanduser()
+
+
+def build_oauth_storage(storage_dir: Path = DEFAULT_OAUTH_STORAGE_DIR) -> FileTreeStore:
+    """Return a disk-backed OAuth token store under ``storage_dir`` with 0700 perms."""
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(storage_dir, 0o700)
+    return FileTreeStore(
+        data_directory=storage_dir,
+        key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(storage_dir),
+        collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(storage_dir),
+    )
+
+
+class GatewayOAuth(OAuth):
+    """FastMCP OAuth provider that blocks browser popups in daemon/probe contexts."""
+
+    def __init__(self, *args: Any, allow_browser: bool = False, **kwargs: Any) -> None:
+        self._allow_browser = allow_browser
+        super().__init__(*args, **kwargs)
+
+    async def redirect_handler(self, authorization_url: str) -> None:
+        if not self._allow_browser:
+            target = getattr(self, "mcp_url", "upstream")
+            raise RuntimeError(
+                f"OAuth login required for {target}; run 'mcp-stack upstream oauth-login <name>'"
+            )
+        print(f"Opening browser for OAuth login: {authorization_url}", flush=True)
+        await super().redirect_handler(authorization_url)
+
+    async def callback_handler(self) -> tuple[str, str | None]:
+        if not self._allow_browser:
+            target = getattr(self, "mcp_url", "upstream")
+            raise RuntimeError(
+                f"OAuth login required for {target}; run 'mcp-stack upstream oauth-login <name>'"
+            )
+        return await super().callback_handler()
+
+
+def _build_http_transport(
+    cfg: UpstreamServerConfig,
+    headers: dict[str, str],
+    *,
+    allow_browser: bool = False,
+    storage_dir: Path = DEFAULT_OAUTH_STORAGE_DIR,
+) -> StreamableHttpTransport:
+    assert cfg.url is not None
+    oauth_auth = (
+        GatewayOAuth(
+            cfg.url,
+            scopes=cfg.oauth_scopes or None,
+            client_name="MCP Workshop Gateway",
+            token_storage=build_oauth_storage(storage_dir),
+            callback_host="127.0.0.1",
+            callback_port=cfg.oauth_callback_port,
+            callback_timeout=900.0,
+            allow_browser=allow_browser,
+        )
+        if cfg.oauth
+        else None
+    )
+    return StreamableHttpTransport(
+        cfg.url,
+        headers=headers or None,
+        auth=oauth_auth,
+    )
 
 
 def _slug_for(name: str) -> str:
@@ -222,9 +296,8 @@ def build_upstream_proxy(
             info["authReasonCode"] = reason_code
             info["detail"] = detail
             return None, info
-        transport: StreamableHttpTransport | StdioTransport = StreamableHttpTransport(
-            cfg.url,
-            headers=headers or None,
+        transport: StreamableHttpTransport | StdioTransport = _build_http_transport(
+            cfg, headers, allow_browser=False
         )
     else:
         if not cfg.command:
@@ -270,7 +343,7 @@ def build_upstream_proxy(
             args=list(cfg.args),
             env=merged_env,
             cwd=str(cfg.cwd) if cfg.cwd is not None else None,
-            keep_alive=True,
+            keep_alive=cfg.keep_alive,
         )
 
     proxy = create_proxy(transport, name=slug)
@@ -336,8 +409,8 @@ async def probe_all_upstreams(settings: MCPStackSettings) -> list[dict[str, Any]
             continue
         if cfg.transport == "http" and cfg.url:
             headers, _ = resolve_secret_mapping(cfg.headers, resolver)
-            transport: StreamableHttpTransport | StdioTransport = StreamableHttpTransport(
-                cfg.url, headers=headers or None
+            transport: StreamableHttpTransport | StdioTransport = _build_http_transport(
+                cfg, headers, allow_browser=False
             )
         else:
             env_ovr, _ = resolve_secret_mapping(cfg.env, resolver)
@@ -364,3 +437,30 @@ async def probe_all_upstreams(settings: MCPStackSettings) -> list[dict[str, Any]
             meta["error"] = str(exc)[:240]
         results.append(meta)
     return results
+
+
+async def login_oauth_upstream(
+    name: str,
+    cfg: UpstreamServerConfig,
+    settings: MCPStackSettings,
+    *,
+    storage_dir: Path = DEFAULT_OAUTH_STORAGE_DIR,
+) -> dict[str, Any]:
+    """Run an interactive browser OAuth 2.1 login and persist tokens for daemon reuse."""
+    if cfg.transport != "http" or not cfg.url or not cfg.oauth:
+        raise ValueError(f"Upstream {name!r} must use transport='http', url, and oauth=true.")
+    resolver = SecretResolver(settings.secrets)
+    headers, _ = resolve_secret_mapping(cfg.headers, resolver)
+    transport = _build_http_transport(
+        cfg, headers, allow_browser=True, storage_dir=storage_dir
+    )
+    async with Client(transport) as cli:
+        tools = await asyncio.wait_for(cli.list_tools(), timeout=max(cfg.timeout_s, 920.0))
+    tool_names = [getattr(t, "name", "") for t in tools]
+    return {
+        "name": name,
+        "url": cfg.url,
+        "connected": True,
+        "toolCount": len(tool_names),
+        "tools": tool_names,
+    }

@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {
+      "path": "~/repos/atelier/templates/agents/skills",
+      "include_only": ["mlflow-e2e-eval-loop", "mlflow-mcp", "mlflow-mcp-recovery"]
+    },
+    {
+      "path": "~/.local/share/mcp-stack/registry-skills/web",
+      "include_only": ["devops-deployment", "docker-patterns", "mlflow-scraper"]
+    }
+  ]
+}

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
+import sys
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
@@ -53,15 +59,40 @@ def _compact_session_row(row: dict[str, Any], public_base: str) -> dict[str, Any
     }
 
 
+OMNIGENT_OPS_SCRIPT = Path("/Users/spencer/repos/atelier/scripts/omnigent/omnigent_ops.py")
+
+
+async def _default_agy_ops_runner(args: list[str]) -> dict[str, Any]:
+    """Invoke `omnigent_ops.py agy-bleed ...` asynchronously and parse JSON stdout."""
+    if not OMNIGENT_OPS_SCRIPT.is_file():
+        raise ToolError(f"omnigent_ops.py not found at {OMNIGENT_OPS_SCRIPT}")
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(OMNIGENT_OPS_SCRIPT),
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    out = stdout_b.decode("utf-8", errors="replace").strip()
+    err = stderr_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0:
+        raise ToolError(f"omnigent-ops {' '.join(args)} failed ({proc.returncode}): {err or out}")
+    parsed = json.loads(out) if out else {}
+    return parsed if isinstance(parsed, dict) else {"result": parsed}
+
+
 def create_omnigent_server(
     settings: MCPStackSettings,
     *,
     secret_resolver: SecretResolver | None = None,
     http_client: httpx.AsyncClient | None = None,
     auth: Any | None = None,
+    agy_ops_runner: Callable[[list[str]], Awaitable[dict[str, Any]]] | None = None,
 ) -> FastMCP:
     """Create the async Omnigent REST/SSE bridge MCP server."""
     resolver = secret_resolver or SecretResolver(settings.secrets)
+    run_agy_ops = agy_ops_runner or _default_agy_ops_runner
     mcp = FastMCP("omnigent", auth=auth)
     mcp.add_middleware(MLflowTracingMiddleware(settings, "omnigent"))
 
@@ -87,6 +118,7 @@ def create_omnigent_server(
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         base = _base_url()
         url = f"{base}/{path.lstrip('/')}"
@@ -103,6 +135,7 @@ def create_omnigent_server(
             headers["Authorization"] = f"Bearer {token}"
 
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        effective_timeout = timeout if timeout is not None else settings.omnigent.timeout_seconds
 
         try:
             if http_client is not None:
@@ -110,7 +143,7 @@ def create_omnigent_server(
                     method, url, params=clean_params, json=json_body, headers=headers
                 )
             else:
-                async with httpx.AsyncClient(timeout=settings.omnigent.timeout_seconds) as client:
+                async with httpx.AsyncClient(timeout=effective_timeout) as client:
                     resp = await client.request(
                         method, url, params=clean_params, json=json_body, headers=headers
                     )
@@ -127,6 +160,50 @@ def create_omnigent_server(
                 elif body.get("detail") or body.get("message"):
                     detail = str(body.get("detail") or body.get("message"))
             raise ToolError(f"Omnigent API {method} {path} failed ({resp.status_code}): {detail}")
+        return resp.json() if resp.content else {}
+
+    async def _omni_upload(
+        path: str,
+        *,
+        filename: str,
+        content: bytes,
+        content_type: str = "text/markdown",
+        form_fields: dict[str, str] | None = None,
+    ) -> Any:
+        base = _base_url()
+        url = f"{base}/{path.lstrip('/')}"
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Origin": base,
+            "User-Agent": f"mcp-workshop-stack/{__version__}",
+        }
+        token = resolver.resolve(settings.omnigent.token)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        files_payload = {"file": (filename, content, content_type)}
+        data_payload = {k: v for k, v in (form_fields or {}).items() if v}
+        try:
+            if http_client is not None:
+                resp = await http_client.post(
+                    url, files=files_payload, data=data_payload, headers=headers
+                )
+            else:
+                async with httpx.AsyncClient(timeout=settings.omnigent.timeout_seconds) as client:
+                    resp = await client.post(
+                        url, files=files_payload, data=data_payload, headers=headers
+                    )
+        except httpx.HTTPError as exc:
+            raise ToolError(f"Omnigent upload POST {path} failed: {exc}") from exc
+        if resp.status_code >= 400:
+            detail = resp.text[:400]
+            with contextlib.suppress(Exception):
+                body = resp.json()
+                err = body.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    detail = str(err["message"])
+                elif body.get("detail") or body.get("message"):
+                    detail = str(body.get("detail") or body.get("message"))
+            raise ToolError(f"Omnigent API POST {path} failed ({resp.status_code}): {detail}")
         return resp.json() if resp.content else {}
 
     async def _resolve_project(project_name_or_id: str) -> dict[str, Any]:
@@ -173,7 +250,7 @@ def create_omnigent_server(
         workspace: str | None = None,
         model_override: str | None = None,
         workflow_id: str | None = None,
-        smart_routing: bool = True,
+        smart_routing: bool | None = None,
     ) -> dict[str, Any]:
         proj_id: str | None = None
         proj_cfg: dict[str, Any] = {}
@@ -185,6 +262,11 @@ def create_omnigent_server(
         resolved_agent = agent_id or proj_cfg.get("agent_id") or await _resolve_default_agent_id()
         resolved_host = host_id or proj_cfg.get("host_id") or await _resolve_default_host_id()
         resolved_workspace = workspace or proj_cfg.get("workspace")
+        effective_smart_routing = (
+            smart_routing
+            if smart_routing is not None
+            else bool(proj_cfg.get("smart_routing", proj_cfg.get("cost_control_mode") != "off"))
+        )
 
         payload: dict[str, Any] = {
             "agent_id": resolved_agent,
@@ -199,11 +281,14 @@ def create_omnigent_server(
             payload["title"] = title
         if model_override:
             payload["model_override"] = model_override
-        elif smart_routing:
+        elif effective_smart_routing:
             payload["cost_control_mode_override"] = "on"
-            payload["subagent_routing_override"] = "off"
+            payload["subagent_routing_override"] = "on"
             if prompt.strip():
                 payload["smart_routing_message"] = prompt
+        elif proj_cfg.get("subagent_routing") is True:
+            payload["cost_control_mode_override"] = "off"
+            payload["subagent_routing_override"] = "on"
         if workflow_id:
             payload["workflow_id"] = workflow_id
 
@@ -250,7 +335,21 @@ def create_omnigent_server(
         active_count = sum(1 for t in tasks if t.get("state") == "active")
         paused_count = sum(1 for t in tasks if t.get("state") == "paused")
 
-        return {
+        agy_bleed_summary: dict[str, Any] | None = None
+        is_local_hub = _base_url().startswith(("http://127.0.0.1", "http://localhost"))
+        if agy_ops_runner is not None or (is_local_hub and OMNIGENT_OPS_SCRIPT.is_file()):
+            with contextlib.suppress(Exception):
+                snap = await asyncio.wait_for(
+                    run_agy_ops(["agy-bleed", "status", "--active-only", "--json"]),
+                    timeout=4.0,
+                )
+                if isinstance(snap.get("summary"), dict):
+                    agy_bleed_summary = {
+                        "autoStopArmed": bool(snap.get("auto_stop_armed", False)),
+                        **snap["summary"],
+                    }
+
+        out_status: dict[str, Any] = {
             "ok": health.get("status") == "ok" and len(online_hosts) > 0,
             "serverVersion": info.get("server_version"),
             "singleUser": bool(info.get("single_user", False)),
@@ -265,9 +364,15 @@ def create_omnigent_server(
             "publicUrl": _public_base_url(),
             "mutationsEnabled": settings.omnigent.allow_mutations,
         }
+        if agy_bleed_summary is not None:
+            out_status["antigravityBleed"] = agy_bleed_summary
+        return out_status
 
     def _compact_project_row(row: dict[str, Any], *, created: bool | None = None) -> dict[str, Any]:
         cfg = row.get("config") or {}
+        smart_routing = cfg.get("smart_routing")
+        if not isinstance(smart_routing, bool):
+            smart_routing = cfg.get("cost_control_mode") == "on"
         out: dict[str, Any] = {
             "id": row.get("id"),
             "name": row.get("name"),
@@ -275,6 +380,7 @@ def create_omnigent_server(
             "agentId": cfg.get("agent_id"),
             "hostId": cfg.get("host_id"),
             "useWorktree": cfg.get("use_worktree"),
+            "smartRouting": bool(smart_routing),
             "baseBranch": cfg.get("base_branch"),
             "icon": cfg.get("icon"),
         }
@@ -297,6 +403,7 @@ def create_omnigent_server(
         icon: str | None = None,
         use_worktree: bool = False,
         base_branch: str | None = None,
+        smart_routing: bool = True,
     ) -> dict[str, Any]:
         """Create an Omnigent project for a repo or playground workspace (case-insensitive)."""
         _require_mutations("create a project")
@@ -323,6 +430,8 @@ def create_omnigent_server(
             "workspace": clean_workspace,
             "agent_id": resolved_agent,
             "use_worktree": use_worktree,
+            "smart_routing": smart_routing,
+            "cost_control_mode": "on" if smart_routing else "off",
         }
         if icon is not None:
             config["icon"] = icon
@@ -361,10 +470,40 @@ def create_omnigent_server(
 
     @mcp.tool()
     async def omnigent_get_session(session_id: str, tail_items: int = 10) -> dict[str, Any]:
-        """Get an Omnigent session snapshot, pending approvals, and recent messages."""
-        sess = await _omni_request("GET", f"/v1/sessions/{session_id}")
-        items = sess.get("items") or []
+        """Get an Omnigent session snapshot, approvals, workflow stages, and recent messages."""
         limit = min(max(1, tail_items), 50)
+        sess: dict[str, Any] = {}
+        sess_err: str | None = None
+        try:
+            fetched = await _omni_request("GET", f"/v1/sessions/{session_id}")
+            if isinstance(fetched, dict):
+                sess = fetched
+        except Exception as exc:
+            sess_err = str(exc)
+
+        labels = sess.get("labels") if isinstance(sess.get("labels"), dict) else {}
+        is_workflow = (
+            bool(sess_err)
+            or sess.get("agent_id") is None
+            or sess.get("kind") == "workflow"
+            or "omnigent.workflow_id" in labels
+        )
+        journal_entries: list[dict[str, Any]] = []
+        if is_workflow:
+            try:
+                j_payload = await _omni_request("GET", f"/v1/sessions/{session_id}/journal")
+                if isinstance(j_payload, dict) and isinstance(j_payload.get("data"), list):
+                    journal_entries = [e for e in j_payload["data"] if isinstance(e, dict)]
+                elif isinstance(j_payload, list):
+                    journal_entries = [e for e in j_payload if isinstance(e, dict)]
+            except Exception:
+                if sess_err and not sess:
+                    raise
+
+        if not sess and not journal_entries and sess_err:
+            raise RuntimeError(sess_err)
+
+        items = sess.get("items") or []
         messages: list[dict[str, Any]] = []
         for it in items:
             if it.get("type") != "message":
@@ -379,20 +518,78 @@ def create_omnigent_server(
                     "createdAt": it.get("created_at"),
                 }
             )
-        return {
+
+        eff_kind = (
+            "workflow"
+            if (journal_entries or sess.get("kind") == "workflow")
+            else sess.get("kind", "default")
+        )
+        out: dict[str, Any] = {
             "id": sess.get("id", session_id),
             "title": sess.get("title"),
             "status": sess.get("status"),
+            "kind": eff_kind,
             "agentName": sess.get("agent_name"),
             "llmModel": sess.get("llm_model"),
             "projectId": sess.get("project_id"),
             "workspace": sess.get("workspace"),
             "gitBranch": sess.get("git_branch"),
             "archived": bool(sess.get("archived", False)),
+            "totalTokens": sess.get("last_total_tokens"),
+            "totalCostUsd": sess.get("total_cost_usd")
+            if sess.get("total_cost_usd") is not None
+            else sess.get("api_equivalent_usd"),
             "pendingElicitations": sess.get("pending_elicitations") or [],
             "sessionUrl": _session_url(str(sess.get("id", session_id))),
             "recentMessages": messages[-limit:],
         }
+
+        if journal_entries:
+            stages_by_id: dict[str, dict[str, Any]] = {}
+            child_sids: list[str] = []
+            plan_name: str | None = None
+            wf_status = out.get("status")
+            for entry in journal_entries:
+                ekind = str(entry.get("kind") or "")
+                estep = str(entry.get("step") or "")
+                ec = entry.get("content") if isinstance(entry.get("content"), dict) else {}
+                if ekind == "plan":
+                    plan_name = str(ec.get("name") or "") or plan_name
+                    for st in ec.get("steps") or ():
+                        if isinstance(st, dict) and st.get("id"):
+                            sid = str(st["id"])
+                            stages_by_id.setdefault(
+                                sid, {"id": sid, "name": st.get("name"), "status": "pending"}
+                            )
+                elif ekind == "plan_status":
+                    wf_status = str(ec.get("status") or wf_status or "running")
+                elif estep:
+                    b = stages_by_id.setdefault(estep, {"id": estep, "status": "pending"})
+                    if ekind == "dispatch":
+                        b["attempt"] = ec.get("attempt", 1)
+                    elif ekind == "dispatch_result":
+                        if isinstance(ec.get("duration_ms"), (int, float)):
+                            b["durationS"] = round(float(ec["duration_ms"]) / 1000.0, 2)
+                        if ec.get("session_id"):
+                            csid = str(ec["session_id"])
+                            b["childSessionId"] = csid
+                            if csid not in child_sids:
+                                child_sids.append(csid)
+                        m = ec.get("metrics") if isinstance(ec.get("metrics"), dict) else {}
+                        if m.get("model"):
+                            b["model"] = f"{m.get('harness', '')}:{m.get('model')}".strip(":")
+                    elif ekind == "status":
+                        b["status"] = ec.get("status") or b.get("status")
+                        if ec.get("text"):
+                            b["summary"] = str(ec["text"])[:400]
+            if not out.get("title") and plan_name:
+                out["title"] = f"Workflow: {plan_name}"
+            if not out.get("status") and wf_status:
+                out["status"] = wf_status
+            out["workflowStages"] = list(stages_by_id.values())
+            out["childSessionIds"] = child_sids
+
+        return out
 
     @mcp.tool()
     async def omnigent_list_workflows() -> list[dict[str, Any]]:
@@ -478,7 +675,7 @@ def create_omnigent_server(
         workspace: str | None = None,
         model_override: str | None = None,
         workflow_id: str | None = None,
-        smart_routing: bool = True,
+        smart_routing: bool | None = None,
     ) -> dict[str, Any]:
         """Start a new Omnigent session, inheriting defaults from an optional project name or ID.
 
@@ -528,7 +725,7 @@ def create_omnigent_server(
             body["model_override"] = model_override
         if smart_routing is True:
             body["cost_control_mode_override"] = "on"
-            body["subagent_routing_override"] = "off"
+            body["subagent_routing_override"] = "on"
         elif smart_routing is False:
             body["cost_control_mode_override"] = "off"
             body["subagent_routing_override"] = "off"
@@ -737,5 +934,379 @@ def create_omnigent_server(
         _require_mutations("delete unified memory")
         clean = "/" + path.strip().lstrip("/")
         return await _omni_request("DELETE", "/v1/memory/entry", params={"path": clean})
+
+    @mcp.tool()
+    async def omnigent_agy_bleed_status(
+        include_idle: bool = True,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """Inspect Antigravity threads for XHigh bleed and Tier 1 protection (read-only)."""
+        clamped = max(1, min(limit, 100))
+        cmd = ["agy-bleed", "status", "--json", "--limit", str(clamped)]
+        if not include_idle:
+            cmd.append("--active-only")
+        return await run_agy_ops(cmd)
+
+    @mcp.tool()
+    async def omnigent_agy_configure_guardrail(
+        add_tier1_title: str | None = None,
+        remove_tier1_title: str | None = None,
+        add_tier1_id: str | None = None,
+        remove_tier1_id: str | None = None,
+        auto_stop_armed: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update Antigravity Tier 1 threads or toggle auto_stop_armed (Tier 1 stays exempt)."""
+        _require_mutations("configure Antigravity bleed guardrails")
+        result: dict[str, Any] = {}
+        tier1_fields = (add_tier1_title, remove_tier1_title, add_tier1_id, remove_tier1_id)
+        if any(v is not None for v in tier1_fields):
+            t1_cmd = ["agy-bleed", "tier1"]
+            if add_tier1_title:
+                t1_cmd.extend(["--add-title", add_tier1_title])
+            if remove_tier1_title:
+                t1_cmd.extend(["--remove-title", remove_tier1_title])
+            if add_tier1_id:
+                t1_cmd.extend(["--add-id", add_tier1_id])
+            if remove_tier1_id:
+                t1_cmd.extend(["--remove-id", remove_tier1_id])
+            result = await run_agy_ops(t1_cmd)
+        if auto_stop_armed is not None:
+            arm_flag = "--enable" if auto_stop_armed else "--disable"
+            result = await run_agy_ops(["agy-bleed", "arm", arm_flag])
+        if not result:
+            raise ToolError("Provide at least one Tier 1 or auto_stop_armed change.")
+        return result
+
+    @mcp.tool()
+    async def omnigent_agy_remediate(
+        target: str,
+        action: Literal["stop", "compact", "handoff"],
+        dry_run: bool = True,
+        target_tier: Literal["medium", "flash"] = "medium",
+        project: str | None = None,
+        start_turn: bool = False,
+        override_tier1: bool = False,
+    ) -> dict[str, Any]:
+        """Dry-run (default) or run stop, compact, or idle Omnigent handoff for a thread."""
+        if not dry_run:
+            _require_mutations(f"execute Antigravity {action}")
+        clean_target = target.strip()
+        if not clean_target:
+            raise ToolError("Target conversation ID or title must not be empty.")
+        cmd = ["agy-bleed", action, clean_target]
+        if action == "compact":
+            cmd.extend(["--tier", target_tier])
+        if action in ("stop", "compact") and override_tier1:
+            cmd.append("--override-tier1")
+        if action == "handoff":
+            if project:
+                cmd.extend(["--project", project])
+            if start_turn:
+                cmd.append("--start-turn")
+        if not dry_run:
+            cmd.append("--execute")
+        return await run_agy_ops(cmd)
+
+    @mcp.tool()
+    async def omnigent_factory_get_board(project_id_or_name: str) -> dict[str, Any]:
+        """Get a Factory project's stages, mandate excerpt, team roles, and ticket counts."""
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        pname = str(proj.get("name") or pid)
+        settings_doc = await _omni_request("GET", f"/v1/projects/{pid}/factory")
+        identities_doc = await _omni_request("GET", f"/v1/projects/{pid}/identities")
+        tickets_doc = await _omni_request(
+            "GET", f"/v1/projects/{pid}/tickets", params={"limit": 100}
+        )
+        tickets_rows = tickets_doc.get("data", []) if isinstance(tickets_doc, dict) else []
+        counts_by_stage: dict[str, int] = {}
+        for ticket in tickets_rows:
+            sid = str(ticket.get("stage_id") or "unknown")
+            counts_by_stage[sid] = counts_by_stage.get(sid, 0) + 1
+        mandate = str(settings_doc.get("mandate") or "")
+        return {
+            "projectId": pid,
+            "projectName": pname,
+            "boardUrl": f"{_public_base_url()}/projects/{quote(pname, safe='')}",
+            "enabled": bool(settings_doc.get("enabled")),
+            "reviewStage": settings_doc.get("review_stage"),
+            "stages": (settings_doc.get("stages") or {}).get("stages", []),
+            "mandateExcerpt": mandate[:600],
+            "mandateLength": len(mandate),
+            "identities": [
+                {
+                    "id": i.get("id"),
+                    "name": i.get("name"),
+                    "isLead": bool(i.get("is_lead")),
+                    "agentId": i.get("agent_id"),
+                }
+                for i in (identities_doc.get("data") or [])
+                if not i.get("retired_at")
+            ],
+            "routerIdentity": identities_doc.get("router_identity_id")
+            or identities_doc.get("router_identity"),
+            "reviewerIdentity": identities_doc.get("reviewer_identity_id")
+            or identities_doc.get("reviewer_identity"),
+            "ticketCountsByStage": counts_by_stage,
+            "ticketCountSampled": len(tickets_rows),
+        }
+
+    @mcp.tool()
+    async def omnigent_factory_list_tickets(
+        project_id_or_name: str,
+        stage_id: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List or search tickets on a Factory project board."""
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        clamped = max(1, min(limit, 100))
+        if query and query.strip():
+            return await _omni_request(
+                "GET",
+                f"/v1/projects/{pid}/tickets/search",
+                params={"q": query.strip(), "stage_id": stage_id, "limit": clamped},
+            )
+        return await _omni_request(
+            "GET",
+            f"/v1/projects/{pid}/tickets",
+            params={"stage_id": stage_id, "limit": clamped},
+        )
+
+    async def _is_runner_online(session_id: str) -> bool:
+        """Return False only when /health explicitly reports runner_online=False for session_id."""
+        try:
+            health = await _omni_request(
+                "GET", "/health", params={"session_ids": session_id}, timeout=10.0
+            )
+        except ToolError:
+            return True
+        sessions = health.get("sessions") if isinstance(health, dict) else None
+        if isinstance(sessions, dict):
+            entry = sessions.get(session_id)
+            if isinstance(entry, dict) and "runner_online" in entry:
+                return bool(entry["runner_online"])
+        return True
+
+    async def _ensure_role_session(
+        pid: str, role_id_or_name: str = "orchestrator"
+    ) -> dict[str, Any]:
+        """Ensure a Factory role identity has a live active session, starting or reviving it."""
+        identities_doc = await _omni_request("GET", f"/v1/projects/{pid}/identities")
+        identities = [
+            i for i in (identities_doc.get("data") or []) if not i.get("retired_at")
+        ]
+        needle = role_id_or_name.strip().lower()
+        target: dict[str, Any] | None = None
+        if needle in {"orchestrator", "lead"}:
+            target = next(
+                (i for i in identities if i.get("id") == "orchestrator" or i.get("is_lead")),
+                None,
+            )
+        elif needle == "reviewer":
+            rev_id = identities_doc.get("reviewer_identity_id") or identities_doc.get(
+                "reviewer_identity"
+            )
+            if rev_id:
+                target = next((i for i in identities if i.get("id") == rev_id), None)
+        if target is None:
+            target = next(
+                (
+                    i
+                    for i in identities
+                    if str(i.get("id", "")).lower() == needle
+                    or str(i.get("name", "")).strip().lower() == needle
+                ),
+                None,
+            )
+        if target is None:
+            raise ToolError(
+                f"Factory role {role_id_or_name!r} not found in project {pid}."
+            )
+        iid = str(target["id"])
+        existing_sid = target.get("active_session_id")
+        revived = False
+        if existing_sid:
+            if await _is_runner_online(str(existing_sid)):
+                return {
+                    "identityId": iid,
+                    "name": target.get("name"),
+                    "sessionId": existing_sid,
+                    "started": False,
+                    "sessionUrl": _session_url(str(existing_sid)),
+                }
+            revived = True
+        started_doc = await _omni_request(
+            "POST",
+            f"/v1/projects/{pid}/identities/{iid}/session",
+            json_body={},
+            timeout=45.0,
+        )
+        sid = started_doc.get("session_id") or started_doc.get("id")
+        if (
+            revived
+            and sid
+            and str(sid) == str(existing_sid)
+            and iid == "orchestrator"
+            and not await _is_runner_online(str(sid))
+        ):
+            await _omni_request(
+                "POST",
+                f"/v1/projects/{pid}/identities/{iid}/session/stop",
+                json_body={},
+                timeout=45.0,
+            )
+            started_doc = await _omni_request(
+                "POST",
+                f"/v1/projects/{pid}/identities/{iid}/session",
+                json_body={},
+                timeout=45.0,
+            )
+            sid = started_doc.get("session_id") or started_doc.get("id")
+        result: dict[str, Any] = {
+            "identityId": iid,
+            "name": target.get("name"),
+            "sessionId": sid,
+            "started": True,
+            "sessionUrl": _session_url(str(sid)) if sid else None,
+        }
+        if revived:
+            result["revived"] = True
+        return result
+
+    @mcp.tool()
+    async def omnigent_factory_ensure_role_session(
+        project_id_or_name: str,
+        role_id_or_name: str = "orchestrator",
+    ) -> dict[str, Any]:
+        """Ensure a Factory role (e.g. Lead/orchestrator or Reviewer) has a live active session."""
+        _require_mutations("start factory role session")
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        result = await _ensure_role_session(pid, role_id_or_name)
+        return {"projectId": pid, "projectName": proj.get("name"), **result}
+
+    @mcp.tool()
+    async def omnigent_factory_create_ticket(
+        project_id_or_name: str,
+        title: str,
+        description: str = "",
+        stage_id: str | None = None,
+        labels: list[dict[str, str]] | None = None,
+        external_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a scoped ticket on a Factory project board and auto-wake Lead."""
+        _require_mutations("create factory ticket")
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        body: dict[str, Any] = {"title": title.strip(), "description": description}
+        if stage_id:
+            body["stage_id"] = stage_id
+        if labels:
+            body["labels"] = labels
+        if external_ref:
+            body["external_ref"] = external_ref
+        lead_session: dict[str, Any] | None = None
+        with contextlib.suppress(ToolError):
+            lead_session = await _ensure_role_session(pid, "orchestrator")
+        created = await _omni_request("POST", f"/v1/projects/{pid}/tickets", json_body=body)
+        if isinstance(created, dict) and created.get("completed_at") is None and lead_session:
+            created["leadSession"] = lead_session
+        return created
+
+    @mcp.tool()
+    async def omnigent_factory_update_ticket(
+        project_id_or_name: str,
+        ticket_id: str,
+        stage_id: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        add_labels: list[dict[str, str]] | None = None,
+        remove_labels: list[str] | None = None,
+        comment: str | None = None,
+        audience: Literal["human", "agents"] | None = None,
+        final: bool = False,
+    ) -> dict[str, Any]:
+        """Update a Factory ticket's stage, labels, description, or post a final update."""
+        _require_mutations("update factory ticket")
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        body: dict[str, Any] = {}
+        if stage_id is not None:
+            body["stage_id"] = stage_id
+        if title is not None:
+            body["title"] = title
+        if description is not None:
+            body["description"] = description
+        if add_labels:
+            body["add_labels"] = add_labels
+        if remove_labels:
+            body["remove_labels"] = remove_labels
+        if comment is not None:
+            body["comment"] = comment
+        if audience is not None:
+            body["audience"] = audience
+        if final:
+            body["final"] = True
+        if not body:
+            raise ToolError("Provide at least one field to update on the ticket.")
+        reviewer_session: dict[str, Any] | None = None
+        if stage_id == "review":
+            with contextlib.suppress(ToolError):
+                reviewer_session = await _ensure_role_session(pid, "reviewer")
+        updated = await _omni_request(
+            "PATCH", f"/v1/projects/{pid}/tickets/{ticket_id}", json_body=body
+        )
+        if isinstance(updated, dict) and reviewer_session:
+            updated["reviewerSession"] = reviewer_session
+        return updated
+
+    @mcp.tool()
+    async def omnigent_factory_upload_markdown_file(
+        project_id_or_name: str,
+        filename: str,
+        content: str,
+        folder: str = "02-Specs-Wireframes",
+        ticket_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload a Markdown PRD, wireframe, or deliverable into Factory Project Files."""
+        _require_mutations("upload factory file")
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        clean_name = filename.strip()
+        if not clean_name:
+            raise ToolError("Filename must not be empty.")
+        if not clean_name.endswith(".md"):
+            clean_name += ".md"
+        path = (
+            f"/v1/projects/{pid}/tickets/{ticket_id}/attachments"
+            if ticket_id
+            else f"/v1/projects/{pid}/files"
+        )
+        form_fields = {"folder": folder.strip()} if folder and folder.strip() else {}
+        return await _omni_upload(
+            path,
+            filename=clean_name,
+            content=content.encode("utf-8"),
+            content_type="text/markdown",
+            form_fields=form_fields,
+        )
+
+    @mcp.tool()
+    async def omnigent_factory_list_files(
+        project_id_or_name: str,
+        folder: str | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """List files in a Factory project's Deliverables Registry (Files rail)."""
+        proj = await _resolve_project(project_id_or_name)
+        pid = str(proj["id"])
+        clamped = max(1, min(limit, 100))
+        return await _omni_request(
+            "GET",
+            f"/v1/projects/{pid}/files",
+            params={"folder": folder, "limit": clamped},
+        )
 
     return mcp

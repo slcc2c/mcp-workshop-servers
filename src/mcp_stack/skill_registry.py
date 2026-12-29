@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -340,6 +341,27 @@ def get_mlflow_skill_detail(
     }
 
 
+@contextlib.contextmanager
+def _dereferenced_skill_source(skill_dir: Path) -> Iterator[Path]:
+    """Yield a symlink-free copy of skill_dir when any nested path is a symlink."""
+    if not skill_dir.is_dir():
+        yield skill_dir
+        return
+    has_symlink = any(p.is_symlink() for p in skill_dir.rglob("*"))
+    if not has_symlink:
+        yield skill_dir
+        return
+    with tempfile.TemporaryDirectory(prefix="mlflow-skill-deref-") as tmp_dir:
+        dest = Path(tmp_dir) / skill_dir.name
+        shutil.copytree(
+            skill_dir,
+            dest,
+            symlinks=False,
+            ignore=shutil.ignore_patterns(".DS_Store", "__pycache__", ".git"),
+        )
+        yield dest
+
+
 def _resolve_local_skill_source(
     settings: MCPStackSettings,
     *,
@@ -411,12 +433,25 @@ def register_mlflow_skill(
         mlflow_mod = mlflow_module
 
     mlflow_mod.set_tracking_uri(settings.mlflow.tracking_uri)
-    ver = mlflow_mod.genai.register_skill(
-        source=resolved_src,
-        name=target_name,
-        organization=organization.strip(),
-        status=status,
-    )
+    src_path = Path(resolved_src)
+    if (
+        not resolved_src.startswith(("https://", "git://", "http://", "oci://"))
+        and src_path.is_dir()
+    ):
+        with _dereferenced_skill_source(src_path) as upload_dir:
+            ver = mlflow_mod.genai.register_skill(
+                source=str(upload_dir),
+                name=target_name,
+                organization=organization.strip(),
+                status=status,
+            )
+    else:
+        ver = mlflow_mod.genai.register_skill(
+            source=resolved_src,
+            name=target_name,
+            organization=organization.strip(),
+            status=status,
+        )
     ver_num = int(getattr(ver, "version", 1))
     reg_name = str(getattr(ver, "name", target_name or ""))
     if alias and alias.strip():
@@ -909,12 +944,13 @@ def publish_local_skills_to_mlflow(
             continue
 
         try:
-            ver = mlflow_mod.genai.register_skill(
-                source=str(sdir),
-                name=mlflow_name,
-                organization=org,
-                status=target_status,
-            )
+            with _dereferenced_skill_source(sdir) as upload_dir:
+                ver = mlflow_mod.genai.register_skill(
+                    source=str(upload_dir),
+                    name=mlflow_name,
+                    organization=org,
+                    status=target_status,
+                )
             ver_num = int(getattr(ver, "version", 1))
             client.set_skill_alias(
                 name=mlflow_name,
@@ -1347,8 +1383,13 @@ def restore_registry_from_lockfile(
         name = str(entry.get("name") or "")
         org = str(entry.get("organization") or "web")
         src = str(entry.get("source") or "")
+        is_remote = src.startswith(("https://", "git://", "http://", "oci://"))
         cached = mat_root / org / name
-        chosen = str(cached) if (cached / "SKILL.md").is_file() else src
+        chosen = src if is_remote else (str(cached) if (cached / "SKILL.md").is_file() else src)
+        is_local_chosen = (
+            not chosen.startswith(("https://", "git://", "http://", "oci://"))
+            and Path(chosen).exists()
+        )
         if dry_run:
             restored_web.append(
                 {"name": name, "organization": org, "source": chosen, "dryRun": True}
@@ -1359,9 +1400,10 @@ def restore_registry_from_lockfile(
                 settings,
                 source=chosen,
                 organization=org,
-                name=name if Path(chosen).exists() else None,
+                name=name if is_local_chosen else None,
+                skill_names=[name] if is_remote else None,
                 allow_shadow=True,
-                materialize=not Path(chosen).exists(),
+                materialize=not is_local_chosen,
                 sync_harnesses=False,
                 lock_path=lock_file,
                 materialize_root=mat_root,

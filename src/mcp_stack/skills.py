@@ -50,6 +50,24 @@ class SkillTargetSpec(BaseModel):
     sources: list[str] = Field(default_factory=list)
     ignore_names: list[str] = Field(default_factory=list)
     preserve_unlisted: bool = False
+    source_allowlist: dict[str, list[str]] = Field(default_factory=dict)
+
+
+def _expected_skills_for_target(
+    tspec: SkillTargetSpec,
+    canonical: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return ordered canonical skills projected to a single target, honoring source_allowlist."""
+    expected: dict[str, dict[str, Any]] = {}
+    for sid in tspec.sources:
+        allow = set(tspec.source_allowlist[sid]) if sid in tspec.source_allowlist else None
+        for cname, cmeta in canonical.items():
+            if cmeta["sourceId"] != sid or cname in expected:
+                continue
+            if allow is not None and cname not in allow:
+                continue
+            expected[cname] = cmeta
+    return expected
 
 
 class LegacyRootSpec(BaseModel):
@@ -422,14 +440,7 @@ def audit_skills(
     for target_id, tspec in manifest.targets.items():
         tdir = _expand_user_path(tspec.dir, home)
         ignored = set(tspec.ignore_names) | {".DS_Store"}
-        expected_names: list[str] = []
-        for sid in tspec.sources:
-            src_spec = manifest.sources.get(sid)
-            if src_spec is None:
-                continue
-            for cname, cmeta in canonical.items():
-                if cmeta["sourceId"] == sid and cname not in expected_names:
-                    expected_names.append(cname)
+        expected_names = list(_expected_skills_for_target(tspec, canonical).keys())
 
         entries_status: dict[str, dict[str, Any]] = {}
         counts = {
@@ -787,11 +798,7 @@ def sync_skills(
         if not dry_run:
             tdir.mkdir(parents=True, exist_ok=True)
 
-        expected: dict[str, dict[str, Any]] = {}
-        for sid in tspec.sources:
-            for cname, cmeta in canonical.items():
-                if cmeta["sourceId"] == sid and cname not in expected:
-                    expected[cname] = cmeta
+        expected = _expected_skills_for_target(tspec, canonical)
 
         # 1. Remove/quarantine extra_unmanaged entries
         if tdir.exists() and not tspec.preserve_unlisted:
@@ -954,13 +961,14 @@ def promote_skill(
 
     if not dry_run:
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
-        if dest_dir.exists():
-            shutil.rmtree(dest_dir)
-        shutil.copytree(
-            candidate,
-            dest_dir,
-            ignore=shutil.ignore_patterns(".DS_Store", "__pycache__", ".skillfish.json"),
-        )
+        if candidate.resolve() != dest_dir.resolve():
+            if dest_dir.exists():
+                shutil.rmtree(dest_dir)
+            shutil.copytree(
+                candidate,
+                dest_dir,
+                ignore=shutil.ignore_patterns(".DS_Store", "__pycache__", ".skillfish.json"),
+            )
         raw_yaml = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
         src_block = raw_yaml.setdefault("sources", {}).setdefault(source_id, {})
         skills_list = list(src_block.get("skills") or [])
@@ -1240,10 +1248,9 @@ def sync_skills_to_remote_host(
         tspec = manifest.targets.get(tid)
         if tspec is None:
             continue
-        for sid in tspec.sources:
-            for cname, cmeta in canonical.items():
-                if cmeta["sourceId"] == sid and cname not in export_items:
-                    export_items[cname] = cmeta
+        for cname, cmeta in _expected_skills_for_target(tspec, canonical).items():
+            if cname not in export_items:
+                export_items[cname] = cmeta
 
     try:
         probe = subprocess.run(
