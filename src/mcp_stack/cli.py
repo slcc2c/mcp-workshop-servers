@@ -54,7 +54,7 @@ from mcp_stack.gateway.public_omnigent import (
     build_public_omnigent_app,
     load_public_omnigent_config,
 )
-from mcp_stack.gateway.upstreams import probe_all_upstreams
+from mcp_stack.gateway.upstreams import login_oauth_upstream, probe_all_upstreams
 from mcp_stack.registry import sync_mcp_registry
 from mcp_stack.servers.mlflow_server import probe_mcp_http_endpoint
 from mcp_stack.servers.unity_catalog import UCClientAdapter
@@ -1009,6 +1009,33 @@ def upstream_probe(
             return
     res = asyncio.run(probe_all_upstreams(settings))
     typer.echo(json.dumps({"source": "local", "upstreams": res}, indent=2))
+
+
+@upstream_app.command("oauth-login")
+def upstream_oauth_login(
+    name: str = typer.Argument(..., help="Configured upstream server name or slug"),
+) -> None:
+    """Run one-time interactive OAuth 2.1 login and persist tokens for the gateway daemon."""
+    settings = load_settings()
+    configure_logging("INFO")
+    needle = name.strip().replace("_", "-").lower()
+    matched = next(
+        (
+            (k, v)
+            for k, v in settings.gateway.upstream_servers.items()
+            if k == name or k.strip().replace("_", "-").lower() == needle
+        ),
+        None,
+    )
+    if matched is None:
+        typer.echo(f"Unknown upstream server: {name}", err=True)
+        raise typer.Exit(1)
+    key, cfg = matched
+    if not cfg.oauth:
+        typer.echo(f"Upstream {key!r} does not have oauth: true configured.", err=True)
+        raise typer.Exit(1)
+    res = asyncio.run(login_oauth_upstream(key, cfg, settings))
+    typer.echo(json.dumps(res, indent=2))
 
 
 @upstream_app.command("add")

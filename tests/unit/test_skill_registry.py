@@ -463,7 +463,9 @@ def test_publish_local_skills_dereferences_symlinked_skill_md(tmp_path: Path) ->
 
     target_md = repos / "buzz/desktop/screenshot_skill.md"
     target_md.parent.mkdir(parents=True, exist_ok=True)
-    target_md.write_text("---\nname: desktop-screenshot\n---\n\nTake screenshot.\n", encoding="utf-8")
+    target_md.write_text(
+        "---\nname: desktop-screenshot\n---\n\nTake screenshot.\n", encoding="utf-8"
+    )
 
     skill_dir = repos / "buzz/.agents/skills/desktop-screenshot"
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -474,7 +476,13 @@ def test_publish_local_skills_dereferences_symlinked_skill_md(tmp_path: Path) ->
     fake_mlflow = _make_fake_mlflow(store)
     orig_register = fake_mlflow.genai.register_skill
 
-    def _checking_register(*, source: Any, name: str | None = None, organization: str = "", status: str = "draft") -> Any:
+    def _checking_register(
+        *,
+        source: Any,
+        name: str | None = None,
+        organization: str = "",
+        status: str = "draft",
+    ) -> Any:
         md_file = Path(str(source)) / "SKILL.md"
         assert not md_file.is_symlink(), "register_skill received a symlinked SKILL.md"
         seen_uploads.append((md_file.is_symlink(), md_file.read_text(encoding="utf-8")))

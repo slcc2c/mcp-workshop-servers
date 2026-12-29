@@ -10,6 +10,7 @@ import respx
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 from fastmcp.exceptions import ToolError
+
 from mcp_stack.core.config import OmnigentSettings
 from mcp_stack.gateway.app import build_gateway_app
 from mcp_stack.servers.omnigent import create_omnigent_server
@@ -789,3 +790,339 @@ async def test_omnigent_agy_bleed_tools_and_mutation_guards(make_settings) -> No
                     "medium",
                     "--execute",
                 ]
+
+
+async def test_omnigent_factory_bridge_tools(make_settings) -> None:
+    settings = make_settings(
+        omnigent=OmnigentSettings(
+            base_url="http://omni.test",
+            public_url="https://omnigent.slcc2c.com",
+            allow_mutations=False,
+        )
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        _mock_read_routes(router)
+        router.get("http://omni.test/v1/projects/proj_printer/factory").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "project_id": "proj_printer",
+                    "enabled": True,
+                    "review_stage": "review",
+                    "mandate": "# printer — Project Mandate\nKeep chits clean.",
+                    "stages": {"stages": [{"id": "discovery", "name": "Discovery / Grill-Me"}]},
+                },
+            )
+        )
+        router.get("http://omni.test/v1/projects/proj_printer/identities").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "orchestrator", "name": "Lead", "is_lead": True, "agent_id": "a1"},
+                        {"id": "id-rev", "name": "Reviewer", "is_lead": False, "agent_id": "a2"},
+                    ],
+                    "router_identity_id": "orchestrator",
+                    "reviewer_identity_id": "id-rev",
+                },
+            )
+        )
+        router.get("http://omni.test/v1/projects/proj_printer/tickets").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "t-1", "title": "Wireframe", "stage_id": "discovery"}]},
+            )
+        )
+        router.get("http://omni.test/v1/projects/proj_printer/tickets/search").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": [{"id": "t-1", "title": "Wireframe", "stage_id": "discovery"}]},
+            )
+        )
+        router.get("http://omni.test/v1/projects/proj_printer/files").mock(
+            return_value=httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "f-1", "filename": "spec.md"}]},
+            )
+        )
+        create_ticket_route = router.post("http://omni.test/v1/projects/proj_printer/tickets").mock(
+            return_value=httpx.Response(201, json={"id": "t-2", "title": "New Deliverable"})
+        )
+        start_lead_route = router.post(
+            "http://omni.test/v1/projects/proj_printer/identities/orchestrator/session"
+        ).mock(return_value=httpx.Response(200, json={"session_id": "sess-lead-1"}))
+        start_reviewer_route = router.post(
+            "http://omni.test/v1/projects/proj_printer/identities/id-rev/session"
+        ).mock(return_value=httpx.Response(200, json={"session_id": "sess-rev-1"}))
+        patch_ticket_route = router.patch(
+            "http://omni.test/v1/projects/proj_printer/tickets/t-2"
+        ).mock(return_value=httpx.Response(200, json={"id": "t-2", "stage_id": "review"}))
+        upload_route = router.post("http://omni.test/v1/projects/proj_printer/files").mock(
+            return_value=httpx.Response(201, json={"id": "f-2", "filename": "prd.md"})
+        )
+
+        async with httpx.AsyncClient() as http_cli:
+            ro_srv = create_omnigent_server(settings, http_client=http_cli)
+            async with Client(ro_srv) as client:
+                board = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_get_board", {"project_id_or_name": "printer"}
+                        )
+                    ).content[0].text
+                )
+                assert board["enabled"] is True
+                assert board["boardUrl"] == "https://omnigent.slcc2c.com/projects/printer"
+                assert board["ticketCountsByStage"] == {"discovery": 1}
+                assert board["reviewerIdentity"] == "id-rev"
+
+                tickets_res = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_list_tickets",
+                            {"project_id_or_name": "printer", "query": "Wireframe"},
+                        )
+                    ).content[0].text
+                )
+                assert len(tickets_res["data"]) == 1
+
+                files_res = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_list_files",
+                            {"project_id_or_name": "printer", "folder": "02-Specs-Wireframes"},
+                        )
+                    ).content[0].text
+                )
+                assert files_res["data"][0]["filename"] == "spec.md"
+
+                with pytest.raises(ToolError, match="disabled"):
+                    await client.call_tool(
+                        "omnigent_factory_create_ticket",
+                        {"project_id_or_name": "printer", "title": "Blocked"},
+                    )
+
+            settings.omnigent.allow_mutations = True
+            rw_srv = create_omnigent_server(settings, http_client=http_cli)
+            async with Client(rw_srv) as client:
+                created = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_create_ticket",
+                            {
+                                "project_id_or_name": "printer",
+                                "title": "New Deliverable",
+                                "stage_id": "define",
+                                "labels": [{"key": "kind", "value": "creative"}],
+                            },
+                        )
+                    ).content[0].text
+                )
+                assert created["id"] == "t-2"
+                assert create_ticket_route.called
+                assert start_lead_route.called
+                assert created["leadSession"]["sessionId"] == "sess-lead-1"
+                assert created["leadSession"]["started"] is True
+
+                ensured = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_ensure_role_session",
+                            {"project_id_or_name": "printer", "role_id_or_name": "reviewer"},
+                        )
+                    ).content[0].text
+                )
+                assert ensured["identityId"] == "id-rev"
+                assert ensured["sessionId"] == "sess-rev-1"
+                assert ensured["started"] is True
+                assert start_reviewer_route.called
+
+                updated = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_update_ticket",
+                            {
+                                "project_id_or_name": "printer",
+                                "ticket_id": "t-2",
+                                "stage_id": "review",
+                                "comment": "Ready for review.",
+                                "audience": "human",
+                                "final": True,
+                            },
+                        )
+                    ).content[0].text
+                )
+                assert updated["stage_id"] == "review"
+                assert updated["reviewerSession"]["sessionId"] == "sess-rev-1"
+                assert json.loads(patch_ticket_route.calls[0].request.content)["final"] is True
+
+                uploaded = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_upload_markdown_file",
+                            {
+                                "project_id_or_name": "printer",
+                                "filename": "prd",
+                                "content": "# PRD\nHello",
+                                "folder": "02-Specs-Wireframes",
+                            },
+                        )
+                    ).content[0].text
+                )
+                assert uploaded["id"] == "f-2"
+                assert upload_route.called
+                assert upload_route.calls[0].request.headers["Origin"] == "http://omni.test"
+
+
+async def test_omnigent_factory_ensure_role_session_revives_offline_runner(make_settings) -> None:
+    settings = make_settings(
+        omnigent=OmnigentSettings(
+            base_url="http://omni.test",
+            public_url="https://omnigent.slcc2c.com",
+            allow_mutations=True,
+        )
+    )
+    stopped = {"flag": False}
+
+    with respx.mock(assert_all_called=False) as router:
+        _mock_read_routes(router)
+        router.get("http://omni.test/v1/projects/proj_printer/identities").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "orchestrator",
+                            "name": "Lead",
+                            "is_lead": True,
+                            "active_session_id": "sess-dead-1",
+                        }
+                    ]
+                },
+            )
+        )
+        router.get("http://omni.test/health").mock(
+            side_effect=lambda req: httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "sessions": {
+                        req.url.params["session_ids"]: {
+                            "runner_online": req.url.params["session_ids"] == "sess-live-2"
+                        }
+                    },
+                },
+            )
+        )
+        def _stop_handler(_req: httpx.Request) -> httpx.Response:
+            stopped["flag"] = True
+            return httpx.Response(200, json={"stopped": True})
+
+        stop_route = router.post(
+            "http://omni.test/v1/projects/proj_printer/identities/orchestrator/session/stop"
+        ).mock(side_effect=_stop_handler)
+        router.post(
+            "http://omni.test/v1/projects/proj_printer/identities/orchestrator/session"
+        ).mock(
+            side_effect=lambda _req: httpx.Response(
+                200, json={"session_id": "sess-live-2" if stopped["flag"] else "sess-dead-1"}
+            )
+        )
+
+        async with httpx.AsyncClient() as http_cli:
+            srv = create_omnigent_server(settings, http_client=http_cli)
+            async with Client(srv) as client:
+                res = json.loads(
+                    (
+                        await client.call_tool(
+                            "omnigent_factory_ensure_role_session",
+                            {"project_id_or_name": "printer", "role_id_or_name": "orchestrator"},
+                        )
+                    ).content[0].text
+                )
+                assert res["started"] is True
+                assert res["revived"] is True
+                assert res["sessionId"] == "sess-live-2"
+                assert stop_route.called
+
+
+async def test_omnigent_get_session_handles_workflow_sessions_without_agent_binding(
+    make_settings,
+) -> None:
+    settings = make_settings(
+        omnigent=OmnigentSettings(
+            base_url="http://omni.test",
+            public_url="https://omnigent.slcc2c.com",
+            allow_mutations=False,
+        )
+    )
+    with respx.mock(assert_all_called=False) as router:
+        router.get("http://omni.test/v1/sessions/wf_sess_1").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "wf_sess_1",
+                    "agent_id": None,
+                    "agent_name": None,
+                    "status": "idle",
+                    "kind": "default",
+                    "workspace": "/Users/spencer/repos/marko",
+                    "archived": True,
+                    "last_total_tokens": 69915,
+                    "total_cost_usd": None,
+                    "api_equivalent_usd": 1.537444,
+                    "items": [],
+                    "pending_elicitations": [],
+                },
+            )
+        )
+        router.get("http://omni.test/v1/sessions/wf_sess_1/journal").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "kind": "plan",
+                            "content": {
+                                "name": "repo-converge",
+                                "steps": [
+                                    {"id": "implement", "name": "Implement"},
+                                    {"id": "cross-review", "name": "Cross Review"},
+                                ],
+                            },
+                        },
+                        {
+                            "kind": "dispatch_result",
+                            "step": "implement",
+                            "content": {
+                                "duration_ms": 45000,
+                                "session_id": "child_1",
+                                "metrics": {"harness": "codex-native", "model": "gpt-6.3-astra"},
+                            },
+                        },
+                        {
+                            "kind": "status",
+                            "step": "implement",
+                            "content": {"status": "done", "text": "Implemented."},
+                        },
+                    ],
+                },
+            )
+        )
+        async with httpx.AsyncClient() as http_cli:
+            srv = create_omnigent_server(settings, http_client=http_cli)
+            async with Client(srv) as client:
+                detail = json.loads(
+                    (await client.call_tool("omnigent_get_session", {"session_id": "wf_sess_1"}))
+                    .content[0]
+                    .text
+                )
+    assert detail["kind"] == "workflow"
+    assert detail["totalTokens"] == 69915
+    assert detail["totalCostUsd"] == 1.537444
+    assert detail["childSessionIds"] == ["child_1"]
+    assert detail["workflowStages"][0]["status"] == "done"
+
+

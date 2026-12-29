@@ -143,6 +143,9 @@ class UpstreamServerConfig(BaseModel):
     transport: Literal["http", "stdio"]
     url: str | None = None
     headers: dict[str, SecretStr] = Field(default_factory=dict)
+    oauth: bool = False
+    oauth_scopes: list[str] = Field(default_factory=list)
+    oauth_callback_port: int = 53682
     command: str | None = None
     args: list[str] = Field(default_factory=list)
     cwd: Path | None = None
@@ -947,6 +950,11 @@ def serialize_upstream_config(cfg: UpstreamServerConfig) -> dict[str, Any]:
         payload["url"] = cfg.url
     if cfg.headers:
         payload["headers"] = {k: v.get_secret_value() for k, v in cfg.headers.items()}
+    if cfg.oauth:
+        payload["oauth"] = True
+        if cfg.oauth_scopes:
+            payload["oauth_scopes"] = list(cfg.oauth_scopes)
+        payload["oauth_callback_port"] = cfg.oauth_callback_port
     if cfg.command:
         payload["command"] = cfg.command
     if cfg.args:
